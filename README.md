@@ -45,6 +45,7 @@ ln -s /path/to/commitlens/commitlens.py ~/.local/bin/commitlens
 | `paper [commit]` | Academic-style paper: abstract, approach, walkthrough, glossary, comprehension questions. Auto-saved to `commitlens-library/papers/` |
 | `quiz [commit]` | Interactive multiple-choice/true-false quiz about the change. **+15 XP** per correct answer |
 | `tour [commit]` | Guided stop-by-stop walkthrough of every hunk; press `a` at any stop to ask a question. **+8 XP** per stop |
+| `explore` | **Live inside the repository as a text-adventure world.** Directories become places, files become inhabitants who tell you their stories. Travel, ask questions, seek quests. Progress persists per-repo |
 | `ask "question" [commit]` | Ask anything about a change: *"why was the cache removed?"* |
 | `review [commit]` | What a human should double-check: possible bugs, behavior changes, security, missing tests |
 | `flashcards [commit]` | Study flashcards distilled from the change, saved to your library |
@@ -77,13 +78,44 @@ commitlens explain HEAD > docs/why-this-change.md
 ## The game 🎮
 
 Studying your codebase earns XP: correct quiz answers (+15), tour stops (+8), finishing a
-full tour (+25), perfect quizzes (+20), and a little for every paper/explanation you generate (+5).
+full tour (+25), perfect quizzes (+20), discovering places in a world (+5), hearing a
+file's story (+8), fully mapping a world (+40), and a little for every paper/explanation
+you generate (+5).
 
 **Ranks:** Code Tourist → Diff Reader (100) → Hunk Hunter (300) → Patch Scholar (700) →
 Refactor Ranger (1200) → Merge Master (2000) → **Diff Sage** (3500)
 
-**Badges** for firsts, perfect scores, full tours, and 3/7-day streaks. See it all with
-`commitlens profile`. Progress lives in `~/.commitlens/profile.json` and follows you between projects.
+**Badges** for firsts, perfect scores, full tours, world exploration, and 3/7-day streaks.
+See it all with `commitlens profile`. Progress lives in `~/.commitlens/profile.json` and
+follows you between projects.
+
+### Explore mode 🗺
+
+`commitlens explore` turns the whole repository into a persistent text-adventure world.
+On first entry the model forges a **world bible** — a theme that fits what the project
+actually does (a kingdom, a starship, an ancient library...) — and from then on:
+
+```
+  📍 /auth
+  You stand before the Gatehouse District, where every traveler is questioned...
+  Plainly: this directory implements login, sessions, and token validation.
+
+  paths:  1) handlers/ ✦  2) middleware/
+  files:  1) login.py ✦  2) tokens.py
+  > _
+```
+
+- **number** — travel into a subdirectory (✦ = not yet explored)
+- **r N** — a file tells you its own story, in character, ending with the plain technical truth
+- **a why does tokens.py import hmac?** — ask anything about where you're standing
+- **s** — seek a quest: the quest-giver points you at the unexplored code that matters most
+- **m** — your map, with everywhere you've been
+- **u** / **l** / **x** — up a level / look again / leave
+
+Every narration is grounded in real files, real excerpts, and recent git history of that
+directory — the theme is a costume over the truth, never a replacement for it. Your map,
+world theme, and progress persist per-repository (`--reroll` forges a fresh theme), so you
+can come back and keep exploring where you left off.
 
 ## Configuration (multi-machine friendly)
 

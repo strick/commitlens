@@ -463,6 +463,13 @@ def build_mapping(args, diff="", meta="", extra=None):
         "hunk": "",
         "file": "",
         "date": _dt.date.today().isoformat(),
+        "name": "",
+        "tree": "",
+        "readme": "",
+        "world": "",
+        "location": "",
+        "contents": "",
+        "map": "",
     }
     if extra:
         mapping.update(extra)
@@ -502,6 +509,9 @@ BADGES = {
     "streak-3": "On Fire — 3-day activity streak",
     "streak-7": "Unstoppable — 7-day activity streak",
     "diff-sage": "Diff Sage — reached the highest rank",
+    "world-walker": "World Walker — entered a repository's world",
+    "deep-diver": "Deep Diver — heard the stories of 10 files",
+    "cartographer": "Cartographer — visited every place in a world",
 }
 
 
@@ -907,6 +917,325 @@ def cmd_tour(args):
         show_rank_line(profile)
 
 
+# --- explore: live inside the repository as a text-adventure world ---------
+
+IGNORE_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "env",
+               "dist", "build", "target", ".idea", ".vscode", ".next",
+               ".cache", ".tox", ".mypy_cache", ".pytest_cache", "coverage"}
+
+
+def build_world_index(root):
+    """Map the repository: {dir: {'dirs': [...], 'files': [...]}} keyed by
+    posix relpath ('' = root). Uses git ls-files when available (respects
+    .gitignore); falls back to a filtered walk."""
+    rels = []
+    if in_git_repo(str(root)):
+        rels = [l for l in git(str(root), ["ls-files"]).splitlines() if l.strip()]
+    else:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames
+                           if d not in IGNORE_DIRS and not d.startswith(".")]
+            for fn in filenames:
+                rel = os.path.relpath(os.path.join(dirpath, fn), root)
+                rels.append(rel.replace(os.sep, "/"))
+    rels = sorted(rels)[:8000]
+    dirs = {""}
+    for rel in rels:
+        parts = rel.split("/")
+        for i in range(1, len(parts)):
+            dirs.add("/".join(parts[:i]))
+    index = {d: {"dirs": [], "files": []} for d in dirs}
+    for d in sorted(dirs):
+        parent = d.rpartition("/")[0]
+        if d and parent in index:
+            index[parent]["dirs"].append(d)
+    for rel in rels:
+        parent = rel.rpartition("/")[0]
+        if parent in index:
+            index[parent]["files"].append(rel)
+    return index
+
+
+def world_state_path(root):
+    import hashlib
+    wid = hashlib.sha1(str(root).encode()).hexdigest()[:12]
+    return CONFIG_DIR / "worlds" / f"{root.name}-{wid}.json"
+
+
+def load_world(root):
+    path = world_state_path(root)
+    if path.exists():
+        try:
+            return json.loads(path.read_text())
+        except (ValueError, OSError):
+            pass
+    return {"root": str(root), "name": root.name, "theme": "",
+            "visited_dirs": [], "read_files": [],
+            "created": _dt.date.today().isoformat()}
+
+
+def save_world(root, state):
+    path = world_state_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, indent=2))
+
+
+def human_size(n):
+    return f"{n / 1024:.1f} KB" if n >= 1024 else f"{n} B"
+
+
+def preview_file(path, limit=1200):
+    try:
+        data = path.read_bytes()[:limit * 4]
+    except OSError:
+        return "[unreadable]"
+    if b"\x00" in data[:1024]:
+        return "[binary file]"
+    return data.decode("utf-8", "replace")[:limit]
+
+
+def readme_excerpt(root, limit=1500):
+    for name in ("README.md", "README.rst", "README.txt", "README", "readme.md"):
+        p = root / name
+        if p.is_file():
+            return preview_file(p, limit)
+    return "(no README found)"
+
+
+def tree_summary(index, max_lines=50):
+    lines = []
+    for d in sorted(index):
+        if d.count("/") > 1:
+            continue
+        info = index[d]
+        label = "/" + d if d else "(root)"
+        lines.append(f"{label}: {len(info['dirs'])} subdir(s), "
+                     f"{len(info['files'])} file(s): "
+                     + ", ".join(Path(f).name for f in info["files"][:8])
+                     + (" ..." if len(info["files"]) > 8 else ""))
+    return "\n".join(lines[:max_lines])
+
+
+def world_map_text(index, state, max_lines=70):
+    visited = set(state.get("visited_dirs", []))
+    read = set(state.get("read_files", []))
+    lines = []
+    for d in sorted(index):
+        depth = d.count("/") + (1 if d else 0)
+        if depth > 3:
+            continue
+        mark = "✓" if d in visited else "·"
+        label = Path(d).name + "/" if d else state.get("name", "root") + "/"
+        n_read = sum(1 for f in index[d]["files"] if f in read)
+        lines.append(f" {mark} {'  ' * depth}{label}  "
+                     f"({n_read}/{len(index[d]['files'])} files read)")
+    if len(lines) > max_lines:
+        lines = lines[:max_lines] + [f"   ... {len(lines) - max_lines} more places"]
+    pct = 100 * len(visited & set(index)) // max(1, len(index))
+    lines.append(f"   explored: {len(visited & set(index))}/{len(index)} places ({pct}%)"
+                 f" · {len(read)} file stories heard")
+    return "\n".join(lines)
+
+
+def location_context(root, loc, index, is_git, max_chars):
+    info = index[loc]
+    lines = [f"Location: /{loc}" if loc else "Location: repository root"]
+    if info["dirs"]:
+        lines.append("Paths leading onward: " + ", ".join(
+            Path(d).name + f"/ ({len(index[d]['files'])} files"
+            f", {len(index[d]['dirs'])} subdirs)" for d in info["dirs"]))
+    if info["files"]:
+        entries = []
+        for f in info["files"][:30]:
+            try:
+                size = (root / f).stat().st_size
+            except OSError:
+                size = 0
+            entries.append(f"{Path(f).name} ({human_size(size)})")
+        lines.append("Files here: " + ", ".join(entries))
+    if is_git:
+        recent = git(str(root), ["log", "-n5", "--date=short",
+                                 "--pretty=format:%h %ad %s", "--",
+                                 loc or "."], check=False).strip()
+        if recent:
+            lines.append("Recent history of this place:\n" + recent)
+    previews = []
+    named = [f for f in info["files"] if Path(f).name.lower().startswith("readme")]
+    by_size = sorted((f for f in info["files"] if f not in named),
+                     key=lambda f: -(root / f).stat().st_size
+                     if (root / f).exists() else 0)
+    for f in (named + by_size)[:3]:
+        previews.append(f"--- excerpt of {f} ---\n" + preview_file(root / f, 1000))
+    text = "\n".join(lines + previews)
+    return text[:max_chars]
+
+
+def cmd_explore(args):
+    cfg = Config(args)
+    root = Path(args.repo).resolve()
+    if not root.is_dir():
+        die(f"'{args.repo}' is not a directory")
+    is_git = in_git_repo(str(root))
+    index = build_world_index(root)
+    if not index[""]["files"] and not index[""]["dirs"]:
+        die("nothing to explore here — the directory is empty")
+    state = load_world(root)
+    profile = load_profile()
+    grant_badge(profile, "world-walker")
+    if args.reroll:
+        state["theme"] = ""
+
+    world_skill = get_skill("world-location")
+    if not state.get("theme"):
+        ui(c(f"  🌍 Forging the world of {root.name}...", BOLD))
+        mapping = build_mapping(args, extra={
+            "name": root.name, "tree": tree_summary(index),
+            "readme": readme_excerpt(root)})
+        theme = generate(cfg, get_skill("world-intro"), mapping)
+        if not cfg.stream:
+            out(theme)
+        state["theme"] = theme
+        save_world(root, state)
+    else:
+        ui(c(f"  🌍 Returning to the world of {root.name}", BOLD))
+        out(state["theme"])
+
+    visited = set(state.get("visited_dirs", []))
+    read = set(state.get("read_files", []))
+    loc = ""
+    last_prompt = ""
+    last_narration = ""
+
+    def arrive(where, force_narrate=True):
+        nonlocal loc, last_prompt, last_narration
+        loc = where
+        ui("")
+        ui(c(f"  📍 /{loc}" if loc else "  📍 repository root", MAGENTA))
+        if force_narrate:
+            ctx = location_context(root, loc, index, is_git, cfg.max_chars)
+            mapping = build_mapping(args, extra={
+                "world": state["theme"], "location": ctx})
+            last_prompt = fill(world_skill["template"], mapping)
+            last_narration = generate(cfg, world_skill, mapping)
+            if not cfg.stream:
+                out(last_narration)
+        if loc not in visited:
+            visited.add(loc)
+            state["visited_dirs"] = sorted(visited)
+            award(profile, 5, "discovered a new place")
+            if set(index) <= visited and not state.get("cartographer"):
+                state["cartographer"] = True
+                award(profile, 40, "explored every place in this world")
+                grant_badge(profile, "cartographer")
+            save_world(root, state)
+            save_profile(profile)
+        show_options()
+
+    def show_options():
+        info = index[loc]
+        if info["dirs"]:
+            ui(c("  paths:  " + "  ".join(
+                f"{i}) {Path(d).name}/" + ("" if d in visited else " ✦")
+                for i, d in enumerate(info["dirs"], 1)), CYAN))
+        if info["files"]:
+            shown = info["files"][:20]
+            ui(c("  files:  " + "  ".join(
+                f"{i}) {Path(f).name}" + ("" if f in read else " ✦")
+                for i, f in enumerate(shown, 1)), CYAN))
+        ui(c("  ✦ = unexplored · number=travel · r N=read file · a <question>=ask"
+             " · s=seek quest · m=map · l=look again · u=up · x=exit", DIM))
+
+    def read_file(f):
+        nonlocal last_prompt, last_narration
+        ui("")
+        ui(c(f"  📖 {f}", MAGENTA))
+        contents = preview_file(root / f, min(cfg.max_chars // 2, 8000))
+        mapping = build_mapping(args, extra={
+            "world": state["theme"], "file": f, "contents": contents})
+        skill = get_skill("world-read")
+        last_prompt = fill(skill["template"], mapping)
+        last_narration = generate(cfg, skill, mapping)
+        if not cfg.stream:
+            out(last_narration)
+        if f not in read:
+            read.add(f)
+            state["read_files"] = sorted(read)
+            award(profile, 8, "heard a file's story")
+            if len(read) >= 10:
+                grant_badge(profile, "deep-diver")
+            save_world(root, state)
+            save_profile(profile)
+
+    arrive("")
+    while True:
+        try:
+            raw = input("  > ").strip()
+        except EOFError:
+            break
+        low = raw.lower()
+        info = index[loc]
+        if low in ("x", "exit", "quit"):
+            break
+        elif low == "":
+            show_options()
+        elif low == "l":
+            arrive(loc)
+        elif low == "u":
+            if loc:
+                arrive(loc.rpartition("/")[0])
+            else:
+                ui(c("  you are at the edge of the world (repository root).", DIM))
+        elif low == "m":
+            ui(world_map_text(index, state))
+        elif low == "s":
+            mapping = build_mapping(args, extra={
+                "world": state["theme"],
+                "map": world_map_text(index, state)})
+            quest_text = generate(cfg, get_skill("world-quest"), mapping)
+            if not cfg.stream:
+                out(quest_text)
+            award(profile, 2, "sought a quest")
+            save_profile(profile)
+        elif low.startswith("a") and (low == "a" or raw[1:2] == " "):
+            question = raw[2:].strip()
+            if not question:
+                try:
+                    question = input("  your question: ").strip()
+                except EOFError:
+                    break
+            if question and last_narration:
+                messages = [
+                    {"role": "system", "content": world_skill.get("system") or DEFAULT_SYSTEM},
+                    {"role": "user", "content": last_prompt},
+                    {"role": "assistant", "content": last_narration},
+                    {"role": "user", "content": question},
+                ]
+                chat(cfg, messages, stream=cfg.stream, echo=cfg.stream)
+                award(profile, 5, "asked the world a question")
+                save_profile(profile)
+        elif low.startswith("r ") and low[2:].strip().isdigit():
+            i = int(low[2:].strip()) - 1
+            if 0 <= i < len(info["files"][:20]):
+                read_file(info["files"][:20][i])
+            else:
+                ui(c("  no such file here.", YELLOW))
+        elif low.isdigit():
+            i = int(low) - 1
+            if 0 <= i < len(info["dirs"]):
+                arrive(info["dirs"][i])
+            else:
+                ui(c("  no such path.", YELLOW))
+        else:
+            ui(c("  ? number=travel · r N=read · a <question> · s=quest"
+                 " · m=map · l=look · u=up · x=exit", DIM))
+    save_world(root, state)
+    save_profile(profile)
+    ui("")
+    ui(c("  🌍 The world remembers your travels.", BOLD))
+    ui(world_map_text(index, state).splitlines()[-1])
+    show_rank_line(profile)
+
+
 # --- profile / skills / doctor --------------------------------------------
 
 def cmd_profile(args):
@@ -1058,6 +1387,12 @@ def main():
                         help="non-interactive: print the whole tour")
     add_common(p_tour)
 
+    p_explore = sub.add_parser("explore",
+                               help="Live inside the repository as a text-adventure world (earn XP)")
+    p_explore.add_argument("--reroll", action="store_true",
+                           help="forge a fresh world theme for this repository")
+    add_common(p_explore, with_target=False)
+
     p_digest = sub.add_parser("digest", help="Briefing on a series of commits")
     p_digest.add_argument("--last", type=int, default=10, help="number of recent commits (default 10)")
     p_digest.add_argument("--since", help="e.g. '2 weeks ago'")
@@ -1074,7 +1409,7 @@ def main():
     args = parser.parse_args()
     handlers = {name: fn for name, _h, fn in specs}
     handlers.update({"ask": cmd_ask, "run": cmd_run, "quiz": cmd_quiz,
-                     "tour": cmd_tour, "digest": cmd_digest,
+                     "tour": cmd_tour, "explore": cmd_explore, "digest": cmd_digest,
                      "profile": cmd_profile, "skills": cmd_skills,
                      "doctor": cmd_doctor})
     if not args.cmd:
