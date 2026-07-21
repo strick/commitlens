@@ -13,6 +13,7 @@ Quick examples:
   commitlens paper                      # write an academic-style paper about a change
   commitlens quiz                       # test yourself on the change (earn XP!)
   commitlens tour                       # guided hunk-by-hunk walkthrough (earn XP!)
+  commitlens explore                    # guided walkthrough of how a repo is used (earn XP!)
   commitlens ask "why was the cache removed?"
   commitlens digest --last 15           # briefing on recent commits
   commitlens profile                    # your XP, rank, and badges
@@ -469,7 +470,11 @@ def build_mapping(args, diff="", meta="", extra=None):
         "world": "",
         "location": "",
         "contents": "",
-        "map": "",
+        "tone": "",
+        "action": "",
+        "why": "",
+        "title": "",
+        "position": "",
     }
     if extra:
         mapping.update(extra)
@@ -511,7 +516,7 @@ BADGES = {
     "diff-sage": "Diff Sage — reached the highest rank",
     "world-walker": "World Walker — entered a repository's world",
     "deep-diver": "Deep Diver — heard the stories of 10 files",
-    "cartographer": "Cartographer — visited every place in a world",
+    "cartographer": "Cartographer — visited every stop of a journey",
 }
 
 
@@ -917,7 +922,7 @@ def cmd_tour(args):
         show_rank_line(profile)
 
 
-# --- explore: live inside the repository as a text-adventure world ---------
+# --- explore: guided walkthrough of how the repository is used -------------
 
 IGNORE_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "env",
                "dist", "build", "target", ".idea", ".vscode", ".next",
@@ -980,10 +985,6 @@ def save_world(root, state):
     path.write_text(json.dumps(state, indent=2))
 
 
-def human_size(n):
-    return f"{n / 1024:.1f} KB" if n >= 1024 else f"{n} B"
-
-
 def preview_file(path, limit=1200):
     try:
         data = path.read_bytes()[:limit * 4]
@@ -1016,58 +1017,92 @@ def tree_summary(index, max_lines=50):
     return "\n".join(lines[:max_lines])
 
 
-def world_map_text(index, state, max_lines=70):
-    visited = set(state.get("visited_dirs", []))
-    read = set(state.get("read_files", []))
-    lines = []
-    for d in sorted(index):
-        depth = d.count("/") + (1 if d else 0)
-        if depth > 3:
+TONE_THEMED = ("Stay in the voice of the world described below; files are "
+               "characters, calls are journeys between them.")
+TONE_PLAIN = ("Ignore any theme. Narrate like a senior engineer onboarding a "
+              "new teammate: direct, concrete, no fantasy.")
+
+
+def entrypoint_evidence(root, index, budget):
+    """Previews of likely entrypoint files, to help the LLM plan the journey."""
+    special = {"package.json", "pyproject.toml", "makefile", "dockerfile",
+               "setup.py", "manage.py"}
+    stems = {"main", "app", "cli", "index", "__main__"}
+    candidates = []
+    for f in sorted({f for info in index.values() for f in info["files"]}):
+        if f.count("/") > 1:
             continue
-        mark = "✓" if d in visited else "·"
-        label = Path(d).name + "/" if d else state.get("name", "root") + "/"
-        n_read = sum(1 for f in index[d]["files"] if f in read)
-        lines.append(f" {mark} {'  ' * depth}{label}  "
-                     f"({n_read}/{len(index[d]['files'])} files read)")
-    if len(lines) > max_lines:
-        lines = lines[:max_lines] + [f"   ... {len(lines) - max_lines} more places"]
-    pct = 100 * len(visited & set(index)) // max(1, len(index))
-    lines.append(f"   explored: {len(visited & set(index))}/{len(index)} places ({pct}%)"
-                 f" · {len(read)} file stories heard")
+        p = Path(f)
+        if p.name.lower() in special or p.stem.lower() in stems:
+            candidates.append(f)
+    by_size = sorted((f for f in index[""]["files"] if f not in candidates),
+                     key=lambda f: -((root / f).stat().st_size
+                                     if (root / f).exists() else 0))
+    candidates.extend(by_size[:max(0, 2 - len(candidates))])
+    parts, used = [], 0
+    for f in candidates:
+        if used >= budget:
+            break
+        block = f"--- excerpt of {f} ---\n" + preview_file(
+            root / f, min(2500, budget - used)) + "\n"
+        parts.append(block)
+        used += len(block)
+    return "".join(parts) or "(no obvious entrypoint files found)"
+
+
+def normalize_stops(raw_list, index):
+    all_files = {f for info in index.values() for f in info["files"]}
+    stops = []
+    for s in raw_list or []:
+        if not isinstance(s, dict) or not str(s.get("title", "")).strip():
+            continue
+        files = [f for f in (s.get("files") or [])
+                 if isinstance(f, str) and f in all_files][:6]
+        stops.append({"title": str(s["title"]).strip(),
+                      "action": str(s.get("action", "")).strip(),
+                      "files": files,
+                      "why": str(s.get("why", "")).strip()})
+    return stops
+
+
+def plan_journey(cfg, args, root, index):
+    ui(c(f"  🧭 Charting the journey through {root.name}...", BOLD))
+    mapping = build_mapping(args, extra={
+        "name": root.name, "tree": tree_summary(index),
+        "readme": readme_excerpt(root),
+        "contents": entrypoint_evidence(root, index, cfg.max_chars // 2)})
+    raw = generate(cfg, get_skill("journey-plan"), mapping, echo=False)
+    stops = normalize_stops(extract_json_array(raw), index)
+    if len(stops) < 3:
+        die("the model could not plan a journey — try again, --reroll, or a larger model")
+    return stops
+
+
+def stop_context(root, stop, is_git, max_chars):
+    lines = []
+    files = stop["files"]
+    if files:
+        per = min(6000, max(800, max_chars // len(files)))
+        for f in files:
+            lines.append(f"--- excerpt of {f} ---\n" + preview_file(root / f, per))
+        if is_git:
+            recent = git(str(root), ["log", "-n3", "--date=short",
+                                     "--pretty=format:%h %ad %s", "--"] + files,
+                         check=False).strip()
+            if recent:
+                lines.append("Recent history of these files:\n" + recent)
+    else:
+        lines.append("(no specific files at this stop — narrate from the "
+                     "action and its purpose)")
+    return "\n".join(lines)[:max_chars]
+
+
+def itinerary_text(stops, pos, visited):
+    lines = []
+    for i, s in enumerate(stops):
+        mark = "▶" if i == pos else ("✓" if i in visited else "·")
+        lines.append(f"  {mark} {i + 1}. {s['title']}")
     return "\n".join(lines)
-
-
-def location_context(root, loc, index, is_git, max_chars):
-    info = index[loc]
-    lines = [f"Location: /{loc}" if loc else "Location: repository root"]
-    if info["dirs"]:
-        lines.append("Paths leading onward: " + ", ".join(
-            Path(d).name + f"/ ({len(index[d]['files'])} files"
-            f", {len(index[d]['dirs'])} subdirs)" for d in info["dirs"]))
-    if info["files"]:
-        entries = []
-        for f in info["files"][:30]:
-            try:
-                size = (root / f).stat().st_size
-            except OSError:
-                size = 0
-            entries.append(f"{Path(f).name} ({human_size(size)})")
-        lines.append("Files here: " + ", ".join(entries))
-    if is_git:
-        recent = git(str(root), ["log", "-n5", "--date=short",
-                                 "--pretty=format:%h %ad %s", "--",
-                                 loc or "."], check=False).strip()
-        if recent:
-            lines.append("Recent history of this place:\n" + recent)
-    previews = []
-    named = [f for f in info["files"] if Path(f).name.lower().startswith("readme")]
-    by_size = sorted((f for f in info["files"] if f not in named),
-                     key=lambda f: -(root / f).stat().st_size
-                     if (root / f).exists() else 0)
-    for f in (named + by_size)[:3]:
-        previews.append(f"--- excerpt of {f} ---\n" + preview_file(root / f, 1000))
-    text = "\n".join(lines + previews)
-    return text[:max_chars]
 
 
 def cmd_explore(args):
@@ -1084,77 +1119,91 @@ def cmd_explore(args):
     grant_badge(profile, "world-walker")
     if args.reroll:
         state["theme"] = ""
+        state["journey"] = []
 
-    world_skill = get_skill("world-location")
-    if not state.get("theme"):
-        ui(c(f"  🌍 Forging the world of {root.name}...", BOLD))
-        mapping = build_mapping(args, extra={
-            "name": root.name, "tree": tree_summary(index),
-            "readme": readme_excerpt(root)})
-        theme = generate(cfg, get_skill("world-intro"), mapping)
-        if not cfg.stream:
-            out(theme)
-        state["theme"] = theme
+    tone = TONE_PLAIN if args.plain else TONE_THEMED
+    world = ""
+    if not args.plain:
+        if not state.get("theme"):
+            ui(c(f"  🌍 Forging the world of {root.name}...", BOLD))
+            mapping = build_mapping(args, extra={
+                "name": root.name, "tree": tree_summary(index),
+                "readme": readme_excerpt(root)})
+            theme = generate(cfg, get_skill("world-intro"), mapping)
+            if not cfg.stream:
+                out(theme)
+            state["theme"] = theme
+            save_world(root, state)
+        else:
+            ui(c(f"  🌍 Returning to the world of {root.name}", BOLD))
+            out(state["theme"])
+        world = state["theme"]
+
+    if not state.get("journey"):
+        state["journey"] = plan_journey(cfg, args, root, index)
+        state["journey_pos"] = 0
+        state["visited_stops"] = []
+        state["journey_done"] = False
         save_world(root, state)
-    else:
-        ui(c(f"  🌍 Returning to the world of {root.name}", BOLD))
-        out(state["theme"])
-
-    visited = set(state.get("visited_dirs", []))
+    stops = state["journey"]
+    total = len(stops)
+    pos = min(int(state.get("journey_pos", 0) or 0), total - 1)
+    visited = set(state.get("visited_stops", []))
     read = set(state.get("read_files", []))
-    loc = ""
+
+    ui("")
+    ui(c(f"  🧭 THE JOURNEY — how {root.name} is used, in {total} stops", BOLD))
+    ui(itinerary_text(stops, pos, visited))
+
+    stop_skill = get_skill("journey-stop")
+    read_skill = get_skill("journey-read")
     last_prompt = ""
     last_narration = ""
+    last_system = stop_skill.get("system") or DEFAULT_SYSTEM
+    HINT = ("  [Enter]=next stop · b=back · r N=read file · a <question>=ask"
+            " · m=itinerary · l=look again · x=exit")
 
-    def arrive(where, force_narrate=True):
-        nonlocal loc, last_prompt, last_narration
-        loc = where
+    def narrate(i):
+        nonlocal last_prompt, last_narration, last_system
+        stop = stops[i]
         ui("")
-        ui(c(f"  📍 /{loc}" if loc else "  📍 repository root", MAGENTA))
-        if force_narrate:
-            ctx = location_context(root, loc, index, is_git, cfg.max_chars)
-            mapping = build_mapping(args, extra={
-                "world": state["theme"], "location": ctx})
-            last_prompt = fill(world_skill["template"], mapping)
-            last_narration = generate(cfg, world_skill, mapping)
-            if not cfg.stream:
-                out(last_narration)
-        if loc not in visited:
-            visited.add(loc)
-            state["visited_dirs"] = sorted(visited)
-            award(profile, 5, "discovered a new place")
-            if set(index) <= visited and not state.get("cartographer"):
+        ui(c(f"  ▸ stop {i + 1}/{total} — {stop['title']}", MAGENTA))
+        ctx = stop_context(root, stop, is_git, cfg.max_chars)
+        mapping = build_mapping(args, extra={
+            "world": world, "tone": tone, "title": stop["title"],
+            "action": stop["action"], "why": stop["why"],
+            "position": f"stop {i + 1} of {total}", "location": ctx})
+        last_prompt = fill(stop_skill["template"], mapping)
+        last_system = stop_skill.get("system") or DEFAULT_SYSTEM
+        last_narration = generate(cfg, stop_skill, mapping)
+        if not cfg.stream:
+            out(last_narration)
+        if i not in visited:
+            visited.add(i)
+            state["visited_stops"] = sorted(visited)
+            award(profile, 5, "reached a journey stop")
+            if len(visited) == total and not state.get("cartographer"):
                 state["cartographer"] = True
-                award(profile, 40, "explored every place in this world")
+                award(profile, 40, "visited every stop of the journey")
                 grant_badge(profile, "cartographer")
             save_world(root, state)
             save_profile(profile)
-        show_options()
-
-    def show_options():
-        info = index[loc]
-        if info["dirs"]:
-            ui(c("  paths:  " + "  ".join(
-                f"{i}) {Path(d).name}/" + ("" if d in visited else " ✦")
-                for i, d in enumerate(info["dirs"], 1)), CYAN))
-        if info["files"]:
-            shown = info["files"][:20]
-            ui(c("  files:  " + "  ".join(
-                f"{i}) {Path(f).name}" + ("" if f in read else " ✦")
-                for i, f in enumerate(shown, 1)), CYAN))
-        ui(c("  ✦ = unexplored · number=travel · r N=read file · a <question>=ask"
-             " · s=seek quest · m=map · l=look again · u=up · x=exit", DIM))
+        if stop["files"]:
+            ui(c("  files here:  " + "  ".join(
+                f"{j}) {f}" + ("" if f in read else " ✦")
+                for j, f in enumerate(stop["files"], 1)), CYAN))
+        ui(c(HINT, DIM))
 
     def read_file(f):
-        nonlocal last_prompt, last_narration
+        nonlocal last_prompt, last_narration, last_system
         ui("")
         ui(c(f"  📖 {f}", MAGENTA))
         contents = preview_file(root / f, min(cfg.max_chars // 2, 8000))
         mapping = build_mapping(args, extra={
-            "world": state["theme"], "file": f, "contents": contents})
-        skill = get_skill("world-read")
-        last_prompt = fill(skill["template"], mapping)
-        last_narration = generate(cfg, skill, mapping)
+            "world": world, "tone": tone, "file": f, "contents": contents})
+        last_prompt = fill(read_skill["template"], mapping)
+        last_system = read_skill.get("system") or DEFAULT_SYSTEM
+        last_narration = generate(cfg, read_skill, mapping)
         if not cfg.stream:
             out(last_narration)
         if f not in read:
@@ -1166,36 +1215,40 @@ def cmd_explore(args):
             save_world(root, state)
             save_profile(profile)
 
-    arrive("")
+    narrate(pos)
     while True:
+        state["journey_pos"] = pos
+        save_world(root, state)
         try:
             raw = input("  > ").strip()
         except EOFError:
             break
         low = raw.lower()
-        info = index[loc]
         if low in ("x", "exit", "quit"):
             break
-        elif low == "":
-            show_options()
-        elif low == "l":
-            arrive(loc)
-        elif low == "u":
-            if loc:
-                arrive(loc.rpartition("/")[0])
+        elif low in ("", "n", "next"):
+            if pos + 1 < total:
+                pos += 1
+                narrate(pos)
             else:
-                ui(c("  you are at the edge of the world (repository root).", DIM))
+                if not state.get("journey_done"):
+                    state["journey_done"] = True
+                    award(profile, 25, "completed the journey")
+                    save_world(root, state)
+                    save_profile(profile)
+                ui(c("  🏁 The journey is complete — you have walked the path"
+                     " a user walks through this software.", GREEN))
+                ui(c("  b=back to revisit · r N=read · a <question> · x=exit", DIM))
+        elif low == "b":
+            if pos > 0:
+                pos -= 1
+                narrate(pos)
+            else:
+                ui(c("  you are at the first stop.", DIM))
+        elif low == "l":
+            narrate(pos)
         elif low == "m":
-            ui(world_map_text(index, state))
-        elif low == "s":
-            mapping = build_mapping(args, extra={
-                "world": state["theme"],
-                "map": world_map_text(index, state)})
-            quest_text = generate(cfg, get_skill("world-quest"), mapping)
-            if not cfg.stream:
-                out(quest_text)
-            award(profile, 2, "sought a quest")
-            save_profile(profile)
+            ui(itinerary_text(stops, pos, visited))
         elif low.startswith("a") and (low == "a" or raw[1:2] == " "):
             question = raw[2:].strip()
             if not question:
@@ -1205,34 +1258,30 @@ def cmd_explore(args):
                     break
             if question and last_narration:
                 messages = [
-                    {"role": "system", "content": world_skill.get("system") or DEFAULT_SYSTEM},
+                    {"role": "system", "content": last_system},
                     {"role": "user", "content": last_prompt},
                     {"role": "assistant", "content": last_narration},
                     {"role": "user", "content": question},
                 ]
                 chat(cfg, messages, stream=cfg.stream, echo=cfg.stream)
-                award(profile, 5, "asked the world a question")
+                award(profile, 5, "asked about the journey")
                 save_profile(profile)
         elif low.startswith("r ") and low[2:].strip().isdigit():
             i = int(low[2:].strip()) - 1
-            if 0 <= i < len(info["files"][:20]):
-                read_file(info["files"][:20][i])
+            files = stops[pos]["files"]
+            if 0 <= i < len(files):
+                read_file(files[i])
             else:
-                ui(c("  no such file here.", YELLOW))
-        elif low.isdigit():
-            i = int(low) - 1
-            if 0 <= i < len(info["dirs"]):
-                arrive(info["dirs"][i])
-            else:
-                ui(c("  no such path.", YELLOW))
+                ui(c("  no such file at this stop.", YELLOW))
         else:
-            ui(c("  ? number=travel · r N=read · a <question> · s=quest"
-                 " · m=map · l=look · u=up · x=exit", DIM))
+            ui(c("  ?" + HINT.lstrip(), DIM))
+    state["journey_pos"] = pos
     save_world(root, state)
     save_profile(profile)
     ui("")
     ui(c("  🌍 The world remembers your travels.", BOLD))
-    ui(world_map_text(index, state).splitlines()[-1])
+    ui(c(f"  journey: {len(visited)}/{total} stops visited"
+         f" · {len(read)} file stories heard", CYAN))
     show_rank_line(profile)
 
 
@@ -1388,9 +1437,11 @@ def main():
     add_common(p_tour)
 
     p_explore = sub.add_parser("explore",
-                               help="Live inside the repository as a text-adventure world (earn XP)")
+                               help="Guided walkthrough of how the repository is actually used (earn XP)")
     p_explore.add_argument("--reroll", action="store_true",
-                           help="forge a fresh world theme for this repository")
+                           help="forge a fresh world theme and journey for this repository")
+    p_explore.add_argument("--plain", action="store_true",
+                           help="plain technical narration (no adventure theme)")
     add_common(p_explore, with_target=False)
 
     p_digest = sub.add_parser("digest", help="Briefing on a series of commits")
